@@ -1,2 +1,11 @@
+*
+!/**/
+!*.*
 .vscode/
 lib/
+*.o
+*.a
+libsodium-stable/
+.continue/
+blockstore/
+BETANET_COMPLIANCE_TODO.txt

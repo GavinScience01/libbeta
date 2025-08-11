@@ -1,5 +1,5 @@
 //betalib_gov.c - governance & versioning
-#include "betalib.h"
+#include "libbeta.h"
 #include <math.h>
 
 //compute node uptime score

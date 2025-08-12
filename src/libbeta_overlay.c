@@ -6,14 +6,16 @@
 #include <stdio.h>
 #include <string.h>
 #include <sodium.h>
-#include <time.h>
 #include <unistd.h>
 #include <errno.h>
 #include <netdb.h>
 #include <arpa/inet.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
+#include <sys/time.h>
 #include <netinet/in.h>
 #include <stdlib.h>
+#include <mdns.h>
 #include "libbeta.h"
 
 // Block exchange (Bitswap) - deployment-ready
@@ -141,32 +143,79 @@ static int discover_onion(libbeta_peerid_t *peers, size_t max_peers, size_t *fou
     return 0;
 }
 
+typedef struct {
+    libbeta_peerid_t *peers;
+    size_t max_peers;
+    size_t found;
+} mdns_peer_ctx_t;
 
-// mDNS peer discovery using avahi-browse subprocess (Linux/Unix)
-#include <sys/wait.h>
-static int discover_mdns(libbeta_peerid_t *peers, size_t max_peers, size_t *found) {
-    *found = 0;
-    FILE *fp = popen("avahi-browse -prt _betanet._udp | grep '^=;'", "r");
-    if (!fp) return -1;
-    char line[512];
-    while (fgets(line, sizeof(line), fp) && *found < max_peers) {
-        // Example line: '=;eth0;IPv4;peername;_betanet._udp;local;192.168.1.42;12345;'
-        char *saveptr = NULL;
-        char *tok = strtok_r(line, ";", &saveptr);
-        int col = 0;
-        char ip[64] = {0};
-        while (tok) {
-            if (col == 6) strncpy(ip, tok, sizeof(ip)-1);
-            tok = strtok_r(NULL, ";", &saveptr);
-            col++;
-        }
-        if (ip[0]) {
-            memset(peers[*found].id, 0, 32);
-            inet_pton(AF_INET, ip, peers[*found].id);
-            (*found)++;
+// Callback for mdns_query_recv: collect A/AAAA records for discovered peers
+static int mdns_peer_callback(int sock, const struct sockaddr* from, size_t addrlen,
+                             mdns_entry_type_t entry, uint16_t query_id, uint16_t rtype,
+                             uint16_t rclass, uint32_t ttl, const void* data, size_t size,
+                             size_t name_offset, size_t name_length, size_t record_offset,
+                             size_t record_length, void* user_data) {
+    (void)sock; (void)query_id; (void)ttl; (void)name_length; (void)rclass; (void)size;
+    mdns_peer_ctx_t *ctx = (mdns_peer_ctx_t*)user_data;
+    if (ctx->found >= ctx->max_peers) return 1;
+    if (entry == MDNS_ENTRYTYPE_ANSWER) {
+        if (rtype == MDNS_RECORDTYPE_A) {
+            struct sockaddr_in addr;
+            mdns_record_parse_a(data, size, record_offset, record_length, &addr);
+            memset(ctx->peers[ctx->found].id, 0, 32);
+            memcpy(ctx->peers[ctx->found].id, &addr.sin_addr, sizeof(addr.sin_addr));
+            ctx->found++;
+        } else if (rtype == MDNS_RECORDTYPE_AAAA) {
+            struct sockaddr_in6 addr6;
+            mdns_record_parse_aaaa(data, size, record_offset, record_length, &addr6);
+            memset(ctx->peers[ctx->found].id, 0, 32);
+            memcpy(ctx->peers[ctx->found].id, &addr6.sin6_addr, sizeof(addr6.sin6_addr));
+            ctx->found++;
         }
     }
-    pclose(fp);
+    return 0;
+}
+
+static int discover_mdns(libbeta_peerid_t *peers, size_t max_peers, size_t *found) {
+    *found = 0;
+    mdns_peer_ctx_t ctx = { .peers = peers, .max_peers = max_peers, .found = 0 };
+    // Open IPv4 socket for mDNS
+    struct sockaddr_in saddr;
+    memset(&saddr, 0, sizeof(saddr));
+    saddr.sin_family = AF_INET;
+    saddr.sin_addr.s_addr = INADDR_ANY;
+    int sock = mdns_socket_open_ipv4(&saddr);
+    if (sock < 0) return -1;
+
+    // Prepare query for _betanet._udp.local.
+    const char *service = "_betanet._udp.local.";
+    size_t service_len = strlen(service);
+    size_t capacity = 2048;
+    void *buffer = malloc(capacity);
+    if (!buffer) { mdns_socket_close(sock); return -1; }
+
+    // Send PTR query
+    int qid = mdns_query_send(sock, MDNS_RECORDTYPE_PTR, service, service_len, buffer, capacity, 0);
+    if (qid < 0) { free(buffer); mdns_socket_close(sock); return -1; }
+
+    // Wait for responses (up to 2 seconds)
+    fd_set readfs;
+    struct timeval timeout;
+    int nfds = sock + 1;
+    for (int i = 0; i < 4 && ctx.found < ctx.max_peers; ++i) {
+        FD_ZERO(&readfs);
+        FD_SET(sock, &readfs);
+        timeout.tv_sec = 0;
+        timeout.tv_usec = 500000;
+        int res = select(nfds, &readfs, 0, 0, &timeout);
+        if (res > 0 && FD_ISSET(sock, &readfs)) {
+            mdns_query_recv(sock, buffer, capacity, mdns_peer_callback, &ctx, 0);
+        }
+    }
+
+    free(buffer);
+    mdns_socket_close(sock);
+    *found = ctx.found;
     return 0;
 }
 

@@ -16,6 +16,7 @@
 #include <netinet/in.h>
 #include <stdlib.h>
 #include <mdns.h>
+#include <simpleble_c/simpleble.h>
 #include "libbeta.h"
 
 // Block exchange (Bitswap) - deployment-ready
@@ -97,30 +98,45 @@ int check_rate_limit(const libbeta_peerid_t *peer) {
 }
 
 
-// Bluetooth LE peer discovery using bluetoothctl subprocess (Linux)
-static int discover_ble(libbeta_peerid_t *peers, size_t max_peers, size_t *found) {
-    *found = 0;
-    // Scan for BLE devices advertising UUID 0xB7A7 (simulate with bluetoothctl)
-    FILE *fp = popen("timeout 5s bluetoothctl --timeout 4 scan on | grep 'Device'", "r");
-    if (!fp) return -1;
-    char line[512];
-    while (fgets(line, sizeof(line), fp) && *found < max_peers) {
-        // Example line: 'Device AA:BB:CC:DD:EE:FF SomeName'
-        char *mac = strstr(line, "Device ");
-        if (mac) {
-            mac += 7;
-            char addr[18] = {0};
-            strncpy(addr, mac, 17);
-            // Hash MAC address to peerid
-            memset(peers[*found].id, 0, 32);
-            crypto_hash_sha256(peers[*found].id, (const unsigned char*)addr, 17);
-            (*found)++;
-        }
-    }
-    pclose(fp);
-    return 0;
+typedef struct {
+    libbeta_peerid_t *peers;
+    size_t max_peers;
+    size_t found;
+} ble_peer_ctx_t;
+
+static void scan_found(simpleble_adapter_t adapter, simpleble_peripheral_t peripheral, void* userdata) {
+    (void)adapter;
+    ble_peer_ctx_t *ctx = (ble_peer_ctx_t*)userdata;
+    if (!ctx || ctx->found >= ctx->max_peers || peripheral == NULL) return;
+    char* uuid = simpleble_peripheral_address(peripheral);
+    memset(ctx->peers[ctx->found].id, 0, 32);
+    crypto_hash_sha256(ctx->peers[ctx->found].id, (const unsigned char*)uuid, strlen(uuid));
+    printf("Discovered BLE peer: %s\n", uuid);
+    ctx->found++;
 }
 
+static int discover_ble(libbeta_peerid_t *peers, size_t max_peers, size_t *found) {
+    *found = 0;
+    size_t adapter_count = simpleble_adapter_get_count();
+    if (adapter_count == 0) {
+        printf("No BLE adapter found.\n");
+        return 1;
+    }
+    ble_peer_ctx_t ctx = { .peers = peers, .max_peers = max_peers, .found = 0 };
+    for (size_t i = 0; i < adapter_count && ctx.found < ctx.max_peers; ++i) {
+        simpleble_adapter_t adapter = simpleble_adapter_get_handle(i);
+        if (adapter == NULL) continue;
+        simpleble_adapter_set_callback_on_scan_found(adapter, scan_found, &ctx);
+        simpleble_adapter_scan_for(adapter, 3000);
+        simpleble_adapter_release_handle(adapter);
+    }
+    *found = ctx.found;
+    if (*found == 0) {
+        printf("No BLE peripherals found.\n");
+        return 1;
+    }
+    return 0;
+}
 
 // Onion v3 peer discovery by fetching a signed peer list from remote HTTP(S) endpoint (using curl subprocess)
 static int discover_onion(libbeta_peerid_t *peers, size_t max_peers, size_t *found) {

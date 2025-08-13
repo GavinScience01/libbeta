@@ -83,13 +83,6 @@ int libbeta_bootstrap(libbeta_ctx *ctx, libbeta_peerid_t *peers, size_t max_peer
     return 0;
 }
 
-libbeta_err_t libbeta_set_privacy(libbeta_ctx *ctx, libbeta_privacy_mode_t mode) {
-    if (!ctx) return LIBBETA_ERR_INVALID;
-    ctx->privacy_mode = mode;
-    //todo: reconfigure privacy layer
-    return LIBBETA_OK;
-}
-
 const char *libbeta_strerror(libbeta_err_t err) {
     switch (err) {
         case LIBBETA_OK: return "ok";

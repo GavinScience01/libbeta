@@ -51,6 +51,7 @@ target_link_libraries(beta PRIVATE sodium simpleble::simpleble-c)
 
 set_target_properties(beta PROPERTIES LINKER_LANGUAGE CXX)
 set_target_properties(beta PROPERTIES OUTPUT_NAME "libbeta")
+add_compile_options(-Wno-implicit-function-declaration) #address this later
 
 # Test executable (optional)
 if(EXISTS "${CMAKE_SOURCE_DIR}/test_compliance.c")

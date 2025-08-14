@@ -34,37 +34,33 @@ int libbeta_overlay_bitswap(const uint8_t *cid, size_t cid_len, uint8_t *block, 
     return -2;
 }
 
-// Adaptive anti-abuse: sliding window + dynamic PoW
-#include <time.h>
-#define ABUSE_WINDOW 60
+#define ABUSE_WINDOW_USEC (60 * 1000000)
 #define ABUSE_MAX_EVENTS 100
 typedef struct {
-    time_t timestamps[ABUSE_MAX_EVENTS];
+    uint64_t timestamps[ABUSE_MAX_EVENTS]; // microseconds
     int count;
     int pow_difficulty; // bits
 } anti_abuse_state_t;
 static anti_abuse_state_t abuse_state = { .count = 0, .pow_difficulty = 22 };
+static uint64_t get_time_usec() {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (uint64_t)tv.tv_sec * 1000000 + tv.tv_usec;
+}
 static int update_anti_abuse_metrics(const libbeta_peerid_t *peer) {
-    time_t now = time(NULL);
+    uint64_t now = get_time_usec();
     // Remove old events (keep only those within window)
     int j = 0;
     for (int i = 0; i < abuse_state.count; ++i) {
-        if (now - abuse_state.timestamps[i] < ABUSE_WINDOW)
+        if (now - abuse_state.timestamps[i] < ABUSE_WINDOW_USEC)
             abuse_state.timestamps[j++] = abuse_state.timestamps[i];
     }
     abuse_state.count = j;
-    // Always add new event (evict oldest if full)
-    if (abuse_state.count < ABUSE_MAX_EVENTS) {
+    // Only add new event if not exceeding max events in window
+    int count_in_window = abuse_state.count;
+    if (count_in_window < ABUSE_MAX_EVENTS) {
         abuse_state.timestamps[abuse_state.count++] = now;
-    } else {
-        memmove(abuse_state.timestamps, abuse_state.timestamps + 1, (ABUSE_MAX_EVENTS - 1) * sizeof(time_t));
-        abuse_state.timestamps[ABUSE_MAX_EVENTS - 1] = now;
-    }
-    // Count events in window
-    int count_in_window = 0;
-    for (int i = 0; i < abuse_state.count; ++i) {
-        if (now - abuse_state.timestamps[i] < ABUSE_WINDOW)
-            count_in_window++;
+        count_in_window++;
     }
     // Adjust PoW dynamically
     if (count_in_window > ABUSE_MAX_EVENTS * 0.8 && abuse_state.pow_difficulty < 24)
@@ -85,18 +81,15 @@ int check_pow(const libbeta_peerid_t *peer) {
     return 1;
 }
 
-// ...existing code...
-
 #define MAX_PEERS_PER_MIN 1000
 static time_t last_reset = 0;
 static int peer_count = 0;
 int check_rate_limit(const libbeta_peerid_t *peer) {
     // Sliding window rate-limit: max ABUSE_MAX_EVENTS per ABUSE_WINDOW
     int count_in_window = update_anti_abuse_metrics(peer);
-    if (count_in_window > ABUSE_MAX_EVENTS) return 0;
+    if (count_in_window >= ABUSE_MAX_EVENTS) return 0;
     return 1;
 }
-
 
 typedef struct {
     libbeta_peerid_t *peers;
@@ -270,7 +263,7 @@ int libbeta_overlay_discover(libbeta_ctx *ctx, libbeta_peerid_t *peers, size_t m
     if (!ctx || !peers || max_peers == 0) return 0;
     size_t total = 0;
     // 1. Rotating Rendezvous DHT
-    time_t now = time(NULL);
+    uint64_t now = get_time_usec();
     uint64_t epochDay = (uint64_t)(now / 86400);
     for (size_t i = 0; i < max_peers && i < 64; ++i) {
         uint8_t beacon[32];

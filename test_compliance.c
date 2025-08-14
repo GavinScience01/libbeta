@@ -75,6 +75,7 @@ void test_anti_abuse_rate_limit() {
         if (ok) pass++;
         else fail++;
     }
+    printf("anti_abuse_rate_limit: pass=%d, fail=%d\n", pass, fail);
     ASSERT(pass >= 99 && pass <= 101, "anti_abuse_rate_limit: pass count not in expected range (99-101)");
     ASSERT(fail >= 19 && fail <= 21, "anti_abuse_rate_limit: fail count not in expected range (19-21)");
     printf("anti_abuse_rate_limit: PASS\n");

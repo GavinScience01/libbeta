@@ -2,6 +2,7 @@
 #include "libbeta.h"
 #include <stdlib.h>
 #include <string.h>
+#include <sodium.h>
 
 libbeta_err_t libbeta_global_init(void) {
     //todo: initialize crypto libs, networking, etc.
@@ -15,8 +16,15 @@ void libbeta_global_cleanup(void) {
 libbeta_ctx *libbeta_ctx_new(void) {
     libbeta_ctx *ctx = calloc(1, sizeof(libbeta_ctx));
     if (!ctx) return NULL;
+    
+    // Initialize with balanced privacy mode
     ctx->privacy_mode = LIBBETA_PRIVACY_BALANCED;
-    //todo: generate self_id, initialize state
+    ctx->min_hops = 2;         // Default for balanced mode
+    ctx->min_trust_score = 60; // Default for balanced mode
+    
+    // Generate self_id
+    randombytes_buf(ctx->self_id.id, sizeof(ctx->self_id.id));
+    
     return ctx;
 }
 

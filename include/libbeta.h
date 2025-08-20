@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <sys/types.h>
+#include <openssl/ssl.h>
 
 #define LIBBETA_VERSION "1.1.0"
 
@@ -21,6 +22,11 @@ typedef enum {
 } libbeta_err_t;
 
 #define LIBBETA_VERSION "1.1.0"
+
+//ssl help
+int ssl_write_nonblocking(SSL *ssl, int sock, const void *buf, int len);
+int ssl_read_nonblocking(SSL *ssl, int sock, void *buf, int len);
+void wait_for_event(int sock, int want_read);
 
 //encoding utilities
 void libbeta_put_be16(uint8_t *out, uint16_t v);
@@ -67,14 +73,29 @@ int libbeta_hybrid_derive(const uint8_t *sk, const uint8_t *pk, uint8_t *ss);
 //crypto registry (OIDs)
 int libbeta_oid_lookup(const char *oid, char *name, size_t namelen);
 
+// BeaconSet entry
+typedef struct beacon_entry {
+    uint8_t beacon[32];
+    uint64_t timestamp;
+} beacon_entry_t;
+
+// BeaconSet container
+typedef struct beacon_set {
+    beacon_entry_t beacons[64];
+    size_t count;
+} beacon_set_t;
+
 typedef struct {
     uint8_t id[32];
 } libbeta_peerid_t;
 
 typedef enum {
-    LIBBETA_PRIVACY_STRICT = 0,
-    LIBBETA_PRIVACY_BALANCED = 1,
-    LIBBETA_PRIVACY_PERFORMANCE = 2
+    LIBBETA_PRIVACY_HIGH = 0,
+    LIBBETA_PRIVACY_MEDIUM = 1,
+    LIBBETA_PRIVACY_LOW = 2,
+    LIBBETA_PRIVACY_STRICT = 0,      // Alias for HIGH
+    LIBBETA_PRIVACY_BALANCED = 1,    // Alias for MEDIUM
+    LIBBETA_PRIVACY_PERFORMANCE = 2   // Alias for LOW
 } libbeta_privacy_mode_t;
 
 typedef struct {
@@ -89,6 +110,8 @@ typedef struct {
     int connected;
     libbeta_peerid_t self_id;
     libbeta_privacy_mode_t privacy_mode;
+    int min_hops;               // Minimum number of hops for mixing
+    int min_trust_score;        // Minimum trust score for peer selection
     //...internal state...
 } libbeta_ctx;
 
@@ -113,6 +136,23 @@ int libbeta_bootstrap(libbeta_ctx *ctx, libbeta_peerid_t *peers, size_t max_peer
 
 libbeta_err_t libbeta_set_privacy(libbeta_ctx *ctx, libbeta_privacy_mode_t mode);
 
+// Bitswap Protocol Functions
+int libbeta_bitswap_add_want(const uint8_t *cid, int priority);
+int libbeta_bitswap_remove_want(const uint8_t *cid);
+int libbeta_bitswap_send_want_list(const libbeta_peerid_t *peer);
+int libbeta_bitswap_handle_block(const uint8_t *cid, const uint8_t *data, size_t len);
+int libbeta_bitswap_request_blocks(void);
+int libbeta_bitswap_add_peer(const libbeta_peerid_t *peer);
+int libbeta_bitswap_remove_peer(const libbeta_peerid_t *peer);
+
+// Privacy Layer Functions
+const beacon_set_t* libbeta_get_beacon_set(void);
+void libbeta_generate_stream_entropy(uint8_t *entropy, size_t len, const uint8_t *stream_id);
+int libbeta_calculate_peer_trust(const libbeta_peerid_t *peer);
+int libbeta_check_topology_diversity(const libbeta_peerid_t *nodes, size_t count);
+libbeta_err_t libbeta_set_privacy(libbeta_ctx *ctx, libbeta_privacy_mode_t mode);
+int libbeta_select_mixnodes(const libbeta_peerid_t *all, size_t n, 
+                           libbeta_peerid_t *out, size_t hops);
 
 // Section 5: Cover Transport (HTX, TLS, Noise, etc.)
 
@@ -123,6 +163,16 @@ typedef struct {
     // Add more fields as needed for calibration, ALPN, etc.
 } libbeta_tls_params_t;
 int libbeta_tls_handshake(const libbeta_tls_params_t *params);
+int libbeta_server_handshake(SSL *ssl);
+int libbeta_server_read(SSL *ssl, void *buf, int len);
+int libbeta_server_write(SSL *ssl, const void *buf, int len);
+void libbeta_server_cleanup(SSL *ssl, int client_fd);
+int libbeta_alpn_select_cb(SSL *ssl, 
+                         const unsigned char **out,
+                         unsigned char *outlen,
+                         const unsigned char *in,
+                         unsigned int inlen,
+                         void *arg);
 
 // --- 5.2 Access-ticket bootstrap ---
 typedef struct {

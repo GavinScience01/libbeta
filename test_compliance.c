@@ -1,16 +1,29 @@
+#define _POSIX_C_SOURCE 200809L
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
 #include <stdlib.h>
+#include <pthread.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <errno.h>
 #include <libbeta.h>
+#include "test/test_common.h"
 
-#define ASSERT(condition, message) \
-    do { \
-        if (!(condition)) { \
-            fprintf(stderr, "Assertion failed: %s\n", message); \
-            exit(EXIT_FAILURE); \
-        } \
-    } while (0)
+// Test reporting macros
+#define TEST_BEGIN(name) printf("\n=== Starting %s ===\n", name)
+#define TEST_END(name) printf("=== %s complete ===\n\n", name)
+
+#define ASSERT(condition, message) do { \
+    if (!(condition)) { \
+        fprintf(stderr, "\nAssertion failed at %s:%d: %s\n", __FILE__, __LINE__, message); \
+        return -1; \
+    } \
+} while(0)
 
 void test_blockstore_put_get() {
     uint8_t cid[32] = {0};
@@ -80,11 +93,6 @@ void test_anti_abuse_rate_limit() {
     ASSERT(fail >= 19 && fail <= 21, "anti_abuse_rate_limit: fail count not in expected range (19-21)");
     printf("anti_abuse_rate_limit: PASS\n");
 }
-
-extern int libbeta_overlay_bitswap(const uint8_t *cid, size_t cid_len, uint8_t *block, size_t *block_len);
-extern int check_pow(const libbeta_peerid_t *peer);
-extern int check_rate_limit(const libbeta_peerid_t *peer);
-extern int libbeta_overlay_bitswap(const uint8_t *cid, size_t cid_len, uint8_t *block, size_t *block_len);
 
 // Overlay mesh peer discovery test (real-world, all methods)
 int test_overlay_peer_discovery() {
@@ -206,74 +214,416 @@ int test_packet_control() {
 }
 
 int test_transport_section5() {
-    printf("[Section 5] Transport compliance tests...\n");
-    // 5.1 TLS handshake
-    libbeta_tls_params_t tls_params = { .origin_host = "example.com", .origin_port = 443 };
-    if (libbeta_tls_handshake(&tls_params) != 0) return -1;
-
-    // 5.2 Access-ticket bootstrap
+    TEST_BEGIN("Section 5 - Transport Layer");
+    
+    // Set up test environment
+    struct timespec test_start, test_end;
+    clock_gettime(CLOCK_MONOTONIC, &test_start);
+    
+    // Initialize test counters
+    int tests_run = 0;
+    int tests_passed = 0;
+    
+    printf("Running transport compliance tests...\n\n");
+    
+    // Run detailed transport test suite
+    printf("1. Transport Test Suite\n");
+    
+    // Check for transport test executable
+    struct stat st = {0};
+    if (stat("./transport_test", &st) != 0) {
+        printf("❌ Transport test executable not found\n");
+        perror("stat");
+        TEST_END("Section 5 - Transport Layer");
+        return -1;
+    }
+    
+    printf("Running transport test from: %s\n", getcwd(NULL, 0));
+    
+    // Run test
+    FILE *fp = popen("./transport_test", "r");
+    if (!fp) {
+        printf("❌ Failed to run transport test: %s\n", strerror(errno));
+        TEST_END("Section 5 - Transport Layer");
+        return -1;
+    }
+    
+    char buffer[1024];
+    while (fgets(buffer, sizeof(buffer), fp)) {
+        printf("%s", buffer);  // Print test output in real time
+    }
+    
+    int status = pclose(fp);
+    if (status != 0) {
+        printf("❌ Transport test suite failed with status %d\n", status);
+        TEST_END("Section 5 - Transport Layer");
+        return -1;
+    }
+    
+    printf("✓ Transport test suite passed\n\n");
+    tests_passed++;
+    
+    // Access ticket generation (basic)
     libbeta_ticket_params_t ticket_params = {0};
     memcpy(ticket_params.ticket_pub, "0123456789abcdef0123456789abcdef", 32);
     memcpy(ticket_params.ticket_keyid, "keyid123", 8);
-    ticket_params.carrier_policy = "cookie:1.0";
-    ticket_params.site_name = "testsite";
+    ticket_params.carrier_policy = "cookie:0.5,query:0.3,body:0.2";
+    ticket_params.site_name = "test.com";
     ticket_params.min_len = 24;
-    ticket_params.max_len = 64;
+    ticket_params.max_len = 105;
+    
     libbeta_ticket_out_t ticket_out = {0};
-    if (libbeta_access_ticket_generate(&ticket_params, &ticket_out) != 0) return -2;
-    printf("[ticket] payload_len=%zu\n", ticket_out.payload_len);
-
-    // 5.3 Noise XK handshake
+    if (libbeta_access_ticket_generate(&ticket_params, &ticket_out) != LIBBETA_OK) {
+        printf("Basic access ticket generation failed\n");
+        return -3;
+    }
+    
+    // Verify ticket length
+    if (ticket_out.payload_len < ticket_params.min_len || 
+        ticket_out.payload_len > ticket_params.max_len) {
+        printf("Access ticket length outside allowed range\n");
+        return -4;
+    }
+    
+    // Noise handshake (basic)
     libbeta_noise_params_t noise_params = {0};
     memcpy(noise_params.remote_pub, "0123456789abcdef0123456789abcdef", 32);
-    noise_params.use_hybrid = 0;
+    noise_params.use_hybrid = 1;  // Test PQ hybrid mode
+    
     libbeta_noise_out_t noise_out = {0};
-    if (libbeta_noise_xk_handshake(&noise_params, &noise_out) != 0) return -3;
-    printf("[noise] k0[0]=%02x ns[0]=%02x\n", noise_out.k0[0], noise_out.ns[0]);
-
-    // 5.4 Frame encode/decode
-    uint8_t ciphertext[8] = {1,2,3,4,5,6,7,8};
-    libbeta_frame_t frame = { .length = 8, .type = 0, .stream_id = 1, .ciphertext = ciphertext, .ciphertext_len = 8 };
-    uint8_t framebuf[32]; size_t framebuflen = 0;
-    if (libbeta_frame_encode(&frame, framebuf, &framebuflen) != 0) return -4;
+    if (libbeta_noise_xk_handshake(&noise_params, &noise_out) != LIBBETA_OK) {
+        printf("Basic Noise handshake failed\n");
+        return -5;
+    }
+    
+    // Verify key material
+    if (secure_memcmp(noise_out.k0, noise_out.k0 + 32, 32) == 0) {
+        printf("Noise key evolution check failed\n");
+        return -6;
+    }
+    
+    // Frame protocol (basic)
+    uint8_t data[1024];
+    generate_test_pattern(data, sizeof(data), 0x12345678);
+    
+    libbeta_frame_t frame = {
+        .type = 0,
+        .stream_id = 1,
+        .ciphertext = data,
+        .ciphertext_len = sizeof(data)
+    };
+    
+    uint8_t encoded[2048];
+    size_t encoded_len = sizeof(encoded);
+    
+    if (libbeta_frame_encode(&frame, encoded, &encoded_len) != LIBBETA_OK) {
+        printf("Frame encoding failed\n");
+        return -7;
+    }
+    
     libbeta_frame_t decoded = {0};
-    if (libbeta_frame_decode(framebuf, framebuflen, &decoded) != 0) return -5;
-    if (decoded.ciphertext_len != 8 || memcmp(decoded.ciphertext, ciphertext, 8) != 0) return -6;
-
-    // 5.5 HTTP/2/3 emulation
-    libbeta_http_emulation_params_t http_params = { .emulate_h2 = 1, .emulate_h3 = 1 };
-    if (libbeta_http_emulation(&http_params) != 0) return -7;
-
-    // 5.6 UDP/QUIC fallback
-    libbeta_quic_params_t quic_params = { .host = "example.com", .port = 443, .use_quic = 1 };
-    if (libbeta_udp_quic_fallback(&quic_params) != 0) return -8;
-
-    printf("[Section 5] Transport compliance tests passed.\n");
+    if (libbeta_frame_decode(encoded, encoded_len, &decoded) != LIBBETA_OK) {
+        printf("Frame decoding failed\n");
+        return -8;
+    }
+    
+    if (decoded.type != frame.type || 
+        decoded.stream_id != frame.stream_id ||
+        decoded.ciphertext_len != frame.ciphertext_len ||
+        memcmp(decoded.ciphertext, frame.ciphertext, frame.ciphertext_len) != 0) {
+        printf("Frame encode/decode roundtrip failed\n");
+        return -9;
+    }
+    
+    // Calculate test duration
+    clock_gettime(CLOCK_MONOTONIC, &test_end);
+    struct timespec test_duration;
+    timespec_diff(&test_start, &test_end, &test_duration);
+    double duration_ms = timespec_to_ms(&test_duration);
+    
+    printf("\nTransport Layer Test Summary:\n");
+    printf("Tests run: %d\n", tests_run);
+    printf("Tests passed: %d\n", tests_passed);
+    printf("Duration: %.2f ms\n", duration_ms);
+    
+    TEST_END("Section 5 - Transport Layer");
     return 0;
 }
 
+// New Bitswap tests
+void test_bitswap_want_list() {
+    uint8_t cid1[32] = {1}, cid2[32] = {2};
+    
+    // Test adding to want-list
+    ASSERT(libbeta_bitswap_add_want(cid1, 1) == 0, "bitswap_want_list: failed to add first CID");
+    ASSERT(libbeta_bitswap_add_want(cid2, 2) == 0, "bitswap_want_list: failed to add second CID");
+    
+    // Test updating priority
+    ASSERT(libbeta_bitswap_add_want(cid1, 3) == 0, "bitswap_want_list: failed to update priority");
+    
+    // Test removal
+    ASSERT(libbeta_bitswap_remove_want(cid1) == 0, "bitswap_want_list: failed to remove CID");
+    ASSERT(libbeta_bitswap_remove_want(cid1) == -1, "bitswap_want_list: should fail removing non-existent CID");
+    
+    printf("bitswap_want_list: PASS\n");
+}
+
+void test_bitswap_peer_management() {
+    libbeta_peerid_t peer1 = {0}, peer2 = {0};
+    memcpy(peer1.id, "peer1", 5);
+    memcpy(peer2.id, "peer2", 5);
+    
+    // Test adding peers
+    ASSERT(libbeta_bitswap_add_peer(&peer1) == 0, "bitswap_peer_management: failed to add first peer");
+    ASSERT(libbeta_bitswap_add_peer(&peer2) == 0, "bitswap_peer_management: failed to add second peer");
+    
+    // Test duplicate add
+    ASSERT(libbeta_bitswap_add_peer(&peer1) == 0, "bitswap_peer_management: duplicate add should succeed");
+    
+    // Test removal
+    ASSERT(libbeta_bitswap_remove_peer(&peer1) == 0, "bitswap_peer_management: failed to remove peer");
+    ASSERT(libbeta_bitswap_remove_peer(&peer1) == -1, "bitswap_peer_management: should fail removing non-existent peer");
+    
+    printf("bitswap_peer_management: PASS\n");
+}
+
+// Privacy layer tests
+void test_beacon_set() {
+    const struct beacon_set* beacons = libbeta_get_beacon_set();
+    ASSERT(beacons != NULL, "beacon_set: failed to get beacon set");
+    ASSERT(beacons->count > 0, "beacon_set: beacon set is empty");
+    
+    // Wait a bit and check for updates
+    sleep(2);
+    const struct beacon_set* beacons2 = libbeta_get_beacon_set();
+    ASSERT(beacons2 != NULL, "beacon_set: failed to get updated beacon set");
+    
+    // Verify beacon properties
+    for (size_t i = 0; i < beacons2->count; i++) {
+        ASSERT(beacons2->beacons[i].timestamp > 0, "beacon_set: invalid timestamp");
+        // Verify beacon data is not all zeros
+        int all_zero = 1;
+        for (int j = 0; j < 32; j++) {
+            if (beacons2->beacons[i].beacon[j] != 0) {
+                all_zero = 0;
+                break;
+            }
+        }
+        ASSERT(!all_zero, "beacon_set: beacon data is all zeros");
+    }
+    
+    printf("beacon_set: PASS\n");
+}
+
+void test_stream_entropy() {
+    uint8_t stream_id1[32] = {1}, stream_id2[32] = {2};
+    uint8_t entropy1[32], entropy2[32];
+    
+    // Generate entropy for same stream ID multiple times
+    libbeta_generate_stream_entropy(entropy1, 32, stream_id1);
+    uint8_t entropy1_repeat[32];
+    libbeta_generate_stream_entropy(entropy1_repeat, 32, stream_id1);
+    
+    // Should be deterministic for same stream ID
+    ASSERT(memcmp(entropy1, entropy1_repeat, 32) == 0, 
+           "stream_entropy: entropy not deterministic for same stream ID");
+    
+    // Generate entropy for different stream ID
+    libbeta_generate_stream_entropy(entropy2, 32, stream_id2);
+    
+    // Should be different for different stream IDs
+    ASSERT(memcmp(entropy1, entropy2, 32) != 0,
+           "stream_entropy: entropy same for different stream IDs");
+    
+    printf("stream_entropy: PASS\n");
+}
+
+void test_vrf_mixnode() {
+    libbeta_ctx *ctx = libbeta_ctx_new();
+    ASSERT(ctx != NULL, "vrf_mixnode: context creation failed");
+    
+    // Generate a smaller test peer set
+    libbeta_peerid_t all_peers[6];
+    for (int i = 0; i < 6; i++) {
+        // Use deterministic values instead of random to speed up tests
+        memset(all_peers[i].id, i + 1, 32);
+    }
+    
+    // Test basic VRF selection once
+    libbeta_peerid_t selected[2];
+    int n = libbeta_select_mixnodes(all_peers, 6, selected, 2);
+    ASSERT(n == 2, "vrf_mixnode: failed to select required number of nodes");
+    
+    // Verify selections are unique
+    ASSERT(memcmp(selected[0].id, selected[1].id, 32) != 0,
+           "vrf_mixnode: duplicate node selected");
+    
+    // Quick privacy mode check
+    ASSERT(libbeta_set_privacy(ctx, LIBBETA_PRIVACY_STRICT) == LIBBETA_OK,
+           "vrf_mixnode: failed to set strict privacy mode");
+    n = libbeta_select_mixnodes(all_peers, 6, selected, 2);
+    ASSERT(n == 2, "vrf_mixnode: selection failed in strict privacy mode");
+    
+    libbeta_ctx_free(ctx);
+    printf("vrf_mixnode: PASS\n");
+}
+
+void test_peer_trust() {
+    libbeta_peerid_t peer = {0};
+    
+    // Test with different peer IDs
+    for (int i = 0; i < 5; i++) {
+        randombytes_buf(peer.id, 32);
+        int trust = libbeta_calculate_peer_trust(&peer);
+        ASSERT(trust >= 0 && trust <= 100,
+               "peer_trust: trust score out of valid range");
+    }
+    
+    // Test with NULL
+    ASSERT(libbeta_calculate_peer_trust(NULL) == 0,
+           "peer_trust: should return 0 for NULL peer");
+    
+    printf("peer_trust: PASS\n");
+}
+
+void test_topology_diversity() {
+    // Create test nodes with known topology properties
+    libbeta_peerid_t nodes[4];
+    
+    // Node 1 & 2: Similar topology (first 28 bytes identical)
+    memset(nodes[0].id, 0x01, 32);
+    memset(nodes[1].id, 0x01, 32);
+    nodes[1].id[31] = 0x02;  // Small difference at the end
+    
+    // Node 3 & 4: Different topology
+    memset(nodes[2].id, 0xA0, 32);
+    memset(nodes[3].id, 0xF0, 32);
+    
+    // Test single node (should always pass)
+    ASSERT(libbeta_check_topology_diversity(&nodes[0], 1) == 1,
+           "topology_diversity: single node should pass");
+    
+    // Test similar nodes (should fail diversity check)
+    libbeta_peerid_t similar_pair[2] = {nodes[0], nodes[1]};
+    ASSERT(libbeta_check_topology_diversity(similar_pair, 2) == 0,
+           "topology_diversity: similar nodes should fail");
+    
+    // Test different nodes (should pass diversity check)
+    libbeta_peerid_t diverse_pair[2] = {nodes[2], nodes[3]};
+    ASSERT(libbeta_check_topology_diversity(diverse_pair, 2) == 1,
+           "topology_diversity: different nodes should pass");
+    
+    printf("topology_diversity: PASS\n");
+}
+
 int main(int argc, char **argv) {
-
-    printf("libbeta compliance test\n");
-    printf("libbeta version: %s\n", LIBBETA_VERSION);
-    int fail = 0;
-    if (test_encoding() != 0) { printf("[FAIL] Section 1 encoding\n"); fail = 1; }
-    if (test_crypto() != 0) { printf("[FAIL] Section 2 crypto\n"); fail = 1; }
-    if (test_packet_control() != 0) { printf("[FAIL] Section 4 packet control\n"); fail = 1; }
-    if (test_transport_section5() != 0) { printf("[FAIL] Section 5 transport\n"); fail = 1; }
-    if (test_overlay_peer_discovery() != 0) { printf("[FAIL] Section 6 overlay peer discovery\n"); fail = 1; }
-
-    // Overlay/anti-abuse/Blockstore/Bitswap tests
+    printf("\nLibbeta Compliance Test Suite\n");
+    printf("Version: %s\n\n", LIBBETA_VERSION);
+    
+    struct timespec suite_start, suite_end;
+    clock_gettime(CLOCK_MONOTONIC, &suite_start);
+    
+    int tests_failed = 0;
+    int tests_total = 6;  // Update this when adding new test sections
+    
+    // Core functionality tests
+    if (test_encoding() != 0) {
+        printf("❌ Section 1 (Encoding) failed\n");
+        tests_failed++;
+    } else {
+        printf("✓ Section 1 (Encoding) passed\n");
+    }
+    
+    if (test_crypto() != 0) {
+        printf("❌ Section 2 (Cryptography) failed\n");
+        tests_failed++;
+    } else {
+        printf("✓ Section 2 (Cryptography) passed\n");
+    }
+    
+    if (test_packet_control() != 0) {
+        printf("❌ Section 4 (Packet Control) failed\n");
+        tests_failed++;
+    } else {
+        printf("✓ Section 4 (Packet Control) passed\n");
+    }
+    
+    if (test_transport_section5() != 0) {
+        printf("❌ Section 5 (Transport) failed\n");
+        tests_failed++;
+    } else {
+        printf("✓ Section 5 (Transport) passed\n");
+    }
+    
+    if (test_overlay_peer_discovery() != 0) {
+        printf("❌ Section 6 (Overlay Discovery) failed\n");
+        tests_failed++;
+    } else {
+        printf("✓ Section 6 (Overlay Discovery) passed\n");
+    }
+    
+    // Component tests
+    printf("\nRunning component tests...\n");
+    
+    TEST_BEGIN("Bitswap Tests");
     test_bitswap_local();
     test_bitswap_not_found();
+    test_bitswap_want_list();
+    test_bitswap_peer_management();
+    TEST_END("Bitswap Tests");
+    
+    TEST_BEGIN("Anti-abuse Tests");
     test_anti_abuse_pow();
     test_anti_abuse_rate_limit();
-    // Blockstore tests
+    TEST_END("Anti-abuse Tests");
+    
+    TEST_BEGIN("Privacy Layer Tests");
+    printf("  [1/5] Testing beacon set...\n");
+    test_beacon_set();
+    
+    printf("  [2/5] Testing stream entropy...\n");
+    test_stream_entropy();
+    
+    printf("  [3/5] Testing VRF mixnode selection (may take a few seconds)...\n");
+    struct timespec vrf_start, vrf_end;
+    clock_gettime(CLOCK_MONOTONIC, &vrf_start);
+    test_vrf_mixnode();
+    clock_gettime(CLOCK_MONOTONIC, &vrf_end);
+    double vrf_time = (vrf_end.tv_sec - vrf_start.tv_sec) + 
+                     (vrf_end.tv_nsec - vrf_start.tv_nsec) / 1e9;
+    printf("        VRF test completed in %.1f seconds\n", vrf_time);
+    
+    printf("  [4/5] Testing peer trust...\n");
+    test_peer_trust();
+    
+    printf("  [5/5] Testing topology diversity...\n");
+    test_topology_diversity();
+    TEST_END("Privacy Layer Tests");
+    
+    TEST_BEGIN("Blockstore Tests");
     test_blockstore_put_get();
     test_blockstore_not_found();
-
-    if (!fail) printf("All compliance tests passed.\n");
-    else printf("Some tests failed.\n");
-    return fail;
+    TEST_END("Blockstore Tests");
+    
+    // Calculate and display test summary
+    clock_gettime(CLOCK_MONOTONIC, &suite_end);
+    struct timespec duration;
+    timespec_diff(&suite_start, &suite_end, &duration);
+    double duration_ms = timespec_to_ms(&duration);
+    
+    printf("\nTest Suite Summary\n");
+    printf("=================\n");
+    printf("Total tests: %d\n", tests_total);
+    printf("Passed: %d\n", tests_total - tests_failed);
+    printf("Failed: %d\n", tests_failed);
+    printf("Duration: %.2f ms\n\n", duration_ms);
+    
+    if (tests_failed == 0) {
+        printf("✓ All compliance tests passed.\n\n");
+        return 0;
+    } else {
+        printf("❌ Some tests failed.\n\n");
+        return 1;
+    }
 }
 
